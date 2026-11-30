@@ -14,6 +14,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "roteador-bootstrap"
+version = "0.1.0"
+dependencies = [
+ "openwrt-uci-transport",
+ "ubus-facade",
+]
+
+[[package]]
 name = "ubus-facade"
 version = "0.1.0"
 

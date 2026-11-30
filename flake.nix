@@ -32,7 +32,41 @@
 
   outputs =
     { self, nixpkgs, substrate, ... }:
-    (import "${substrate}/lib/build/go/tool-release-flake.nix" {
+    let
+      inherit (nixpkgs) lib;
+      systems = [ "aarch64-darwin" "x86_64-darwin" "x86_64-linux" "aarch64-linux" ];
+      bootstrapFor =
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "roteador-bootstrap";
+          version = "0.1.0";
+          src = self;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" "roteador-bootstrap" ];
+          cargoTestFlags = [ "-p" "roteador-bootstrap" ];
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          postInstall = ''
+            install -Dm644 crates/roteador-bootstrap/assets/roteador-adapter $out/share/roteador-bootstrap/roteador-adapter
+            wrapProgram $out/bin/roteador-bootstrap --prefix PATH : ${pkgs.openssh}/bin
+          '';
+          meta.mainProgram = "roteador-bootstrap";
+        };
+      bootstrap = lib.genAttrs systems bootstrapFor;
+      rustOutputs = {
+        packages = lib.genAttrs systems (s: { roteador-bootstrap = bootstrap.${s}; });
+        checks = lib.genAttrs systems (s: { roteador-bootstrap = bootstrap.${s}; });
+        apps = lib.genAttrs systems (s: {
+          roteador-bootstrap = {
+            type = "app";
+            program = "${bootstrap.${s}}/bin/roteador-bootstrap";
+          };
+        });
+      };
+    in
+    lib.recursiveUpdate ((import "${substrate}/lib/build/go/tool-release-flake.nix" {
       inherit nixpkgs;
 
       # ── goToolchain is DELIBERATELY left at its null default ─────────────
@@ -67,5 +101,6 @@
         # `nix/lib/go-cgo-contract-witness.nix` exists as a fleet tripwire on
         # exactly that. A provider magma spawns on a glibc host needs no static
         # link, so the safest move is to not touch the knob at all.
-      };
+      }
+    ) rustOutputs;
 }

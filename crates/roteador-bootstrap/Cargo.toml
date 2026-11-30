@@ -1,0 +1,18 @@
+[package]
+name = "roteador-bootstrap"
+description = "Install and verify the ubus-http adapter on an OpenWrt router over ssh, acting only on difference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+categories.workspace = true
+keywords.workspace = true
+
+[dependencies]
+openwrt-uci-transport = { path = "../openwrt-uci-transport", version = "0.1.0" }
+ubus-facade = { path = "../ubus-facade", version = "0.1.0" }
+
+[lints]
+workspace = true
