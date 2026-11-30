@@ -3639,10 +3639,10 @@
             "instance_on": "0",
             "service_policy_en": "0"
           },
-          "cfg02548a": {
-            ".anonymous": 1,
+          "default_last_sort_default_policy": {
+            ".anonymous": 0,
             ".type": "default",
-            ".name": "cfg02548a",
+            ".name": "default_last_sort_default_policy",
             ".index": 1,
             "type": "default",
             "via": "novpn",
@@ -3667,10 +3667,10 @@
             "via": "novpn",
             "mark": "0x8000"
           },
-          "cfg0492bd": {
-            ".anonymous": 1,
+          "rule_primary_tunnel": {
+            ".anonymous": 0,
             ".type": "rule",
-            ".name": "cfg0492bd",
+            ".name": "rule_primary_tunnel",
             ".index": 3,
             "enabled": "0",
             "killswitch": "1",
@@ -4235,4 +4235,3 @@
     ]
   ]
 }
-

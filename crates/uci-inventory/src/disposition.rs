@@ -121,6 +121,7 @@ pub const CATALOG: &[(&str, Disposition)] = &[
     ("dropbear", MANAGED), // ssh access policy
     ("chrony", MANAGED),   // time sync
     ("upnpd", MANAGED),
+    ("route_policy", MANAGED),
     // ── Secret-bearing: we want these, and cannot have them until the secret
     // is materialised out-of-band. The named option is the blocker.
     (
@@ -396,12 +397,6 @@ pub const CATALOG: &[(&str, Disposition)] = &[
         "wan-access",
         Disposition::DeviceOwned {
             why: "vendor UI mirror of firewall rules",
-        },
-    ),
-    (
-        "route_policy",
-        Disposition::DeviceOwned {
-            why: "vendor policy-routing app state",
         },
     ),
     (
