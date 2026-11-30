@@ -1,5 +1,5 @@
 use crate::device::{Device, DeviceError, Probe, ServiceState};
-use crate::layout::{Artifact, DIR, LOOPBACK_CONFIGS, PREVIOUS, SERVICE};
+use crate::layout::{Artifact, DIR, LOOPBACK_CONFIGS, SERVICE};
 use openwrt_uci_transport::{HostKeyPolicy, Output, SshTarget};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -185,8 +185,14 @@ impl Device for SshDevice {
         self.must(&["dd", &of], Some(bytes)).map(drop)
     }
 
-    fn keep_previous(&mut self) -> Result<(), DeviceError> {
-        self.must(&["cp", "-p", Artifact::Binary.path(), PREVIOUS], None)
+    fn keep_previous(&mut self, artifact: Artifact) -> Result<(), DeviceError> {
+        self.must(&["cp", "-p", artifact.path(), artifact.previous()], None)
+            .map(drop)
+    }
+
+    fn restore_previous(&mut self, artifact: Artifact) -> Result<(), DeviceError> {
+        self.must(&["cp", "-p", artifact.previous(), artifact.staged()], None)?;
+        self.must(&["mv", "-f", artifact.staged(), artifact.path()], None)
             .map(drop)
     }
 

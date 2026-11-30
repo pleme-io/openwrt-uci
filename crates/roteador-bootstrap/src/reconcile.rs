@@ -120,7 +120,32 @@ pub struct Receipt {
     pub adapter_after: Option<Probe>,
     pub enabled: bool,
     pub restarted: bool,
+    pub rollback: Option<Rollback>,
     pub verdict: Verdict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackOutcome {
+    RolledBack,
+    Failed,
+}
+
+impl RollbackOutcome {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RolledBack => "rolled back",
+            Self::Failed => "rollback failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Rollback {
+    pub outcome: RollbackOutcome,
+    pub restored: Vec<Artifact>,
+    pub service: ServiceState,
+    pub adapter: Probe,
 }
 
 impl Receipt {
@@ -136,6 +161,7 @@ impl Receipt {
             adapter_after: None,
             enabled: false,
             restarted: false,
+            rollback: None,
             verdict: Verdict::Refused(reason),
         }
     }
@@ -148,6 +174,17 @@ impl Receipt {
                 .files
                 .iter()
                 .any(|f| f.action != Action::None && self.mode == Mode::Apply)
+    }
+
+    #[must_use]
+    pub fn adapter_failed(&self) -> bool {
+        self.adapter_after.as_ref().is_some_and(|p| !p.answering())
+            || self.service_after.is_some_and(|s| !s.running)
+    }
+
+    #[must_use]
+    pub fn can_roll_back(&self) -> bool {
+        self.files.iter().any(|f| f.previous_kept)
     }
 
     #[must_use]
@@ -226,6 +263,20 @@ impl Receipt {
                     ("before", probe(&self.adapter_before)),
                     ("after", probe(&self.adapter_after)),
                 ]),
+            ),
+            (
+                "rollback",
+                self.rollback.as_ref().map_or(Json::Null, |r| {
+                    Json::obj([
+                        ("outcome", Json::str(r.outcome.name())),
+                        (
+                            "restored",
+                            Json::Arr(r.restored.iter().map(|a| Json::str(a.name())).collect()),
+                        ),
+                        ("service", svc(&Some(r.service))),
+                        ("adapter", probe(&Some(r.adapter.clone()))),
+                    ])
+                }),
             ),
         ])
     }
@@ -340,8 +391,8 @@ fn drive<D: Device>(
         if f.action == Action::None {
             continue;
         }
-        if f.artifact == Artifact::Binary && f.before.is_some() {
-            device.keep_previous()?;
+        if f.before.is_some() {
+            device.keep_previous(f.artifact)?;
             f.previous_kept = true;
         }
         device.commit(f.artifact)?;
@@ -355,15 +406,15 @@ fn drive<D: Device>(
         receipt.restarted = true;
     }
 
-    verify(device, settle, receipt)
+    match verify(device, settle, receipt) {
+        Err(Stop::Refused(reason)) if receipt.adapter_failed() && receipt.can_roll_back() => {
+            Err(roll_back(device, settle, receipt, &reason)?)
+        }
+        other => other,
+    }
 }
 
-fn verify<D: Device>(device: &mut D, settle: Settle, receipt: &mut Receipt) -> Result<(), Stop> {
-    for f in &mut receipt.files {
-        f.after = device.hash(f.artifact.path())?;
-    }
-    let service = device.service()?;
-    receipt.service_after = Some(service);
+fn settled_probe<D: Device>(device: &mut D, settle: Settle) -> Result<Probe, Stop> {
     let mut probe = device.probe()?;
     for _ in 1..settle.attempts.max(1) {
         if probe.answering() {
@@ -372,7 +423,68 @@ fn verify<D: Device>(device: &mut D, settle: Settle, receipt: &mut Receipt) -> R
         std::thread::sleep(settle.delay);
         probe = device.probe()?;
     }
+    Ok(probe)
+}
+
+fn roll_back<D: Device>(
+    device: &mut D,
+    settle: Settle,
+    receipt: &mut Receipt,
+    cause: &str,
+) -> Result<Stop, Stop> {
+    let restored: Vec<Artifact> = receipt
+        .files
+        .iter()
+        .filter(|f| f.previous_kept)
+        .map(|f| f.artifact)
+        .collect();
+    for artifact in &restored {
+        device.restore_previous(*artifact)?;
+    }
+    device.restart()?;
+    let probe = settled_probe(device, settle)?;
+    let service = device.service()?;
+    let names: Vec<&str> = restored.iter().map(|a| a.name()).collect();
+    let recovered = probe.answering() && service.running;
+    let outcome = if recovered {
+        RollbackOutcome::RolledBack
+    } else {
+        RollbackOutcome::Failed
+    };
+    let reason = match &probe {
+        Probe::Silent(d) if !recovered => format!(
+            "{}: the new adapter failed ({cause}); restored {} and the old adapter is silent too: {d}; the restored files and their .prev copies are left in place",
+            outcome.name(),
+            names.join(", ")
+        ),
+        _ if !recovered => format!(
+            "{}: the new adapter failed ({cause}); restored {} and the service is not running; the restored files and their .prev copies are left in place",
+            outcome.name(),
+            names.join(", ")
+        ),
+        _ => format!(
+            "{}: the new adapter failed ({cause}); restored {} and the old adapter answers",
+            outcome.name(),
+            names.join(", ")
+        ),
+    };
+    receipt.rollback = Some(Rollback {
+        outcome,
+        restored,
+        service,
+        adapter: probe,
+    });
+    Ok(Stop::Refused(reason))
+}
+
+fn verify<D: Device>(device: &mut D, settle: Settle, receipt: &mut Receipt) -> Result<(), Stop> {
+    for f in &mut receipt.files {
+        f.after = device.hash(f.artifact.path())?;
+    }
+    let probe = settled_probe(device, settle)?;
     receipt.adapter_after = Some(probe.clone());
+    let service = device.service()?;
+    receipt.service_after = Some(service);
 
     if let Some(f) = receipt
         .files

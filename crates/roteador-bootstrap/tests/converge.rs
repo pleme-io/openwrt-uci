@@ -1,7 +1,6 @@
 use openwrt_uci_transport::Output;
 use roteador_bootstrap::fake::FakeDevice;
-use roteador_bootstrap::layout::PREVIOUS;
-use roteador_bootstrap::reconcile::{Action, Desired, Mode, Settle, Verdict, run};
+use roteador_bootstrap::reconcile::{Action, Desired, Mode, RollbackOutcome, Settle, Verdict, run};
 use roteador_bootstrap::ssh::{SshDevice, parse_configs, parse_sha256sum};
 use roteador_bootstrap::{Artifact, Probe, sha256};
 
@@ -84,7 +83,7 @@ fn absent_adapter_is_installed() {
             .map(String::as_str),
         Some("755")
     );
-    assert!(device.file(PREVIOUS).is_none());
+    assert!(device.file(Artifact::Binary.previous()).is_none());
     assert!(device.enabled && device.running);
     assert!(receipt.enabled && receipt.restarted && receipt.changed());
     assert_eq!(
@@ -117,14 +116,14 @@ fn changed_binary_is_replaced_and_previous_kept() {
     assert_eq!(action(&receipt, Artifact::Facade), Action::None);
     assert_eq!(action(&receipt, Artifact::InitScript), Action::None);
     assert_eq!(device.file(Artifact::Binary.path()), Some(BINARY));
-    assert_eq!(device.file(PREVIOUS), Some(OLD_BINARY));
+    assert_eq!(device.file(Artifact::Binary.previous()), Some(OLD_BINARY));
     assert!(device.file(Artifact::Binary.staged()).is_none());
     assert_eq!(
         device.mutations(),
         [
             "prepare",
             "stage binary",
-            "keep-previous",
+            "keep-previous binary",
             "commit binary",
             "restart"
         ]
@@ -208,18 +207,93 @@ fn check_mode_in_sync_converges() {
     assert_eq!(device.mutations(), [] as [&str; 0]);
 }
 
-#[test]
-fn adapter_silent_after_restart_is_refused_by_name() {
-    let mut device = in_sync().with_file(Artifact::Binary, OLD_BINARY);
-    device.adapter_broken = true;
-    let receipt = apply(&mut device);
-
-    assert_eq!(receipt.exit_code(), 1);
+fn refusal(receipt: &roteador_bootstrap::Receipt) -> &str {
     let Verdict::Refused(reason) = &receipt.verdict else {
         panic!("expected refused, got {:?}", receipt.verdict)
     };
+    reason
+}
+
+#[test]
+fn successful_replace_needs_no_rollback() {
+    let mut device = in_sync().with_file(Artifact::Binary, OLD_BINARY);
+    let receipt = apply(&mut device);
+    assert_eq!(receipt.verdict, Verdict::Converged);
+    assert!(receipt.rollback.is_none());
+    assert!(!device.mutations().iter().any(|m| m.starts_with("restore")));
+}
+
+#[test]
+fn failed_new_adapter_is_rolled_back() {
+    const OLD_FACADE: &[u8] = b"{\"openapi\":\"old\"}";
+    let mut device = in_sync()
+        .with_file(Artifact::Binary, OLD_BINARY)
+        .with_file(Artifact::Facade, OLD_FACADE);
+    device.broken_binaries.push(BINARY.to_vec());
+    let receipt = apply(&mut device);
+
+    assert_eq!(receipt.exit_code(), 1);
+    let reason = refusal(&receipt);
+    assert!(reason.starts_with("rolled back:"), "{reason}");
     assert!(reason.contains("does not answer uci configs"), "{reason}");
-    assert_eq!(device.file(PREVIOUS), Some(OLD_BINARY));
+    let rollback = receipt.rollback.as_ref().expect("rollback recorded");
+    assert_eq!(rollback.outcome, RollbackOutcome::RolledBack);
+    assert_eq!(rollback.restored, [Artifact::Binary, Artifact::Facade]);
+    assert!(rollback.adapter.answering());
+    assert_eq!(device.file(Artifact::Binary.path()), Some(OLD_BINARY));
+    assert_eq!(device.file(Artifact::Facade.path()), Some(OLD_FACADE));
+    assert_eq!(device.file(Artifact::Facade.previous()), Some(OLD_FACADE));
+    assert!(device.file(Artifact::InitScript.previous()).is_none());
+    assert_eq!(
+        device.mutations(),
+        [
+            "prepare",
+            "stage binary",
+            "stage facade",
+            "keep-previous binary",
+            "commit binary",
+            "keep-previous facade",
+            "commit facade",
+            "restart",
+            "restore-previous binary",
+            "restore-previous facade",
+            "restart",
+        ]
+    );
+    assert!(
+        receipt
+            .to_json()
+            .render()
+            .contains("\"outcome\": \"rolled back\"")
+    );
+}
+
+#[test]
+fn failed_rollback_leaves_files_for_a_human() {
+    let mut device = in_sync().with_file(Artifact::Binary, OLD_BINARY);
+    device.broken_binaries.push(BINARY.to_vec());
+    device.broken_binaries.push(OLD_BINARY.to_vec());
+    let receipt = apply(&mut device);
+
+    assert_eq!(receipt.exit_code(), 1);
+    let reason = refusal(&receipt);
+    assert!(reason.starts_with("rollback failed:"), "{reason}");
+    assert!(reason.contains("left in place"), "{reason}");
+    let rollback = receipt.rollback.as_ref().expect("rollback recorded");
+    assert_eq!(rollback.outcome, RollbackOutcome::Failed);
+    assert_eq!(device.file(Artifact::Binary.path()), Some(OLD_BINARY));
+    assert_eq!(device.file(Artifact::Binary.previous()), Some(OLD_BINARY));
+}
+
+#[test]
+fn failed_fresh_install_has_nothing_to_roll_back() {
+    let mut device = FakeDevice::empty();
+    device.broken_binaries.push(BINARY.to_vec());
+    let receipt = apply(&mut device);
+
+    assert_eq!(receipt.exit_code(), 1);
+    assert!(refusal(&receipt).contains("does not answer uci configs"));
+    assert!(receipt.rollback.is_none());
 }
 
 #[test]

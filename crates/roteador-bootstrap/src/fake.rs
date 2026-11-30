@@ -1,16 +1,15 @@
 use crate::device::{Device, DeviceError, Probe, ServiceState};
-use crate::layout::{Artifact, PREVIOUS};
+use crate::layout::Artifact;
 use crate::sha256;
 use std::collections::BTreeMap;
 
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default, Clone)]
 pub struct FakeDevice {
     pub files: BTreeMap<String, Vec<u8>>,
     pub modes: BTreeMap<String, String>,
     pub enabled: bool,
     pub running: bool,
-    pub adapter_broken: bool,
+    pub broken_binaries: Vec<Vec<u8>>,
     pub unreachable: bool,
     pub ops: Vec<String>,
 }
@@ -82,8 +81,9 @@ impl Device for FakeDevice {
     fn probe(&mut self) -> Result<Probe, DeviceError> {
         self.reach("probe".to_owned())?;
         let up = self.running
-            && !self.adapter_broken
-            && self.has(Artifact::Binary)
+            && self
+                .file(Artifact::Binary.path())
+                .is_some_and(|b| !self.broken_binaries.iter().any(|x| x == b))
             && self.has(Artifact::Facade)
             && self.has(Artifact::InitScript);
         Ok(if up {
@@ -104,17 +104,33 @@ impl Device for FakeDevice {
         Ok(())
     }
 
-    fn keep_previous(&mut self) -> Result<(), DeviceError> {
-        self.reach("keep-previous".to_owned())?;
-        let current = self
+    fn keep_previous(&mut self, artifact: Artifact) -> Result<(), DeviceError> {
+        let op = format!("keep-previous {}", artifact.name());
+        self.reach(op.clone())?;
+        let current =
+            self.files
+                .get(artifact.path())
+                .cloned()
+                .ok_or_else(|| DeviceError::Failed {
+                    op,
+                    detail: "nothing to keep".to_owned(),
+                })?;
+        self.files.insert(artifact.previous().to_owned(), current);
+        Ok(())
+    }
+
+    fn restore_previous(&mut self, artifact: Artifact) -> Result<(), DeviceError> {
+        let op = format!("restore-previous {}", artifact.name());
+        self.reach(op.clone())?;
+        let previous = self
             .files
-            .get(Artifact::Binary.path())
+            .get(artifact.previous())
             .cloned()
             .ok_or_else(|| DeviceError::Failed {
-                op: "keep-previous".to_owned(),
-                detail: "no binary to keep".to_owned(),
+                op,
+                detail: "no previous copy".to_owned(),
             })?;
-        self.files.insert(PREVIOUS.to_owned(), current);
+        self.files.insert(artifact.path().to_owned(), previous);
         Ok(())
     }
 

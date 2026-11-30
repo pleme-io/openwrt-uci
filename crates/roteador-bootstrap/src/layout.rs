@@ -1,5 +1,4 @@
 pub const DIR: &str = "/usr/libexec/roteador";
-pub const PREVIOUS: &str = "/usr/libexec/roteador/ubus-http.prev";
 pub const SERVICE: &str = "/etc/init.d/roteador-adapter";
 pub const LOOPBACK_CONFIGS: &str = "http://127.0.0.1:9797/uci/configs";
 
@@ -37,6 +36,15 @@ impl Artifact {
             Self::Binary => "/usr/libexec/roteador/.ubus-http.new",
             Self::Facade => "/usr/libexec/roteador/.facade.openapi.json.new",
             Self::InitScript => "/etc/init.d/.roteador-adapter.new",
+        }
+    }
+
+    #[must_use]
+    pub fn previous(self) -> &'static str {
+        match self {
+            Self::Binary => "/usr/libexec/roteador/ubus-http.prev",
+            Self::Facade => "/usr/libexec/roteador/facade.openapi.json.prev",
+            Self::InitScript => "/usr/libexec/roteador/roteador-adapter.prev",
         }
     }
 

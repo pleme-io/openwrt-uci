@@ -43,7 +43,8 @@ pub trait Device {
     fn probe(&mut self) -> Result<Probe, DeviceError>;
     fn prepare(&mut self) -> Result<(), DeviceError>;
     fn stage(&mut self, artifact: Artifact, bytes: &[u8]) -> Result<(), DeviceError>;
-    fn keep_previous(&mut self) -> Result<(), DeviceError>;
+    fn keep_previous(&mut self, artifact: Artifact) -> Result<(), DeviceError>;
+    fn restore_previous(&mut self, artifact: Artifact) -> Result<(), DeviceError>;
     fn commit(&mut self, artifact: Artifact) -> Result<(), DeviceError>;
     fn enable(&mut self) -> Result<(), DeviceError>;
     fn restart(&mut self) -> Result<(), DeviceError>;
