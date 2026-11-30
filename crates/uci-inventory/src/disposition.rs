@@ -120,6 +120,7 @@ pub const CATALOG: &[(&str, Disposition)] = &[
     ("dhcp", MANAGED),     // dnsmasq + static leases + domains
     ("dropbear", MANAGED), // ssh access policy
     ("chrony", MANAGED),   // time sync
+    ("upnpd", MANAGED),
     // ── Secret-bearing: we want these, and cannot have them until the secret
     // is materialised out-of-band. The named option is the blocker.
     (
@@ -744,6 +745,7 @@ mod tests {
             "ucitrack",
             // Added by roteador-buzios, 2026-09-11.
             "luci-opkg",
+            "upnpd",
         ] {
             assert!(classify(p).is_some(), "unclassified measured package: {p}");
         }
