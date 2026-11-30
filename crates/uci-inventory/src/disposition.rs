@@ -611,7 +611,7 @@ pub const NOT_SECRET: &[&str] = &[
     "rootpasswordauth",
 ];
 
-const SECRET_SUBSTRINGS: &[&str] = &[
+pub const SECRET_SUBSTRINGS: &[&str] = &[
     "key",
     "password",
     "passwd",

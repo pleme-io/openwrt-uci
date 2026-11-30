@@ -13,6 +13,7 @@ package main
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -167,12 +168,44 @@ func (p *openwrtProvider) DataSources(_ context.Context) []func() datasource.Dat
 type uciSectionResource struct{ c *client }
 
 type uciSectionModel struct {
-	ID      types.String `tfsdk:"id"`
-	Config  types.String `tfsdk:"config"`
-	Section types.String `tfsdk:"section"`
-	Type    types.String `tfsdk:"type"`
-	Values  types.Map    `tfsdk:"values"`
-	Lists   types.Map    `tfsdk:"lists"`
+	ID              types.String `tfsdk:"id"`
+	Config          types.String `tfsdk:"config"`
+	Section         types.String `tfsdk:"section"`
+	Type            types.String `tfsdk:"type"`
+	Values          types.Map    `tfsdk:"values"`
+	Lists           types.Map    `tfsdk:"lists"`
+	SensitiveValues types.Map    `tfsdk:"sensitive_values"`
+}
+
+//go:embed secret_classifier.json
+var secretClassifierJSON []byte
+
+type secretClassifier struct {
+	NotSecret        []string `json:"notSecret"`
+	SecretSubstrings []string `json:"secretSubstrings"`
+}
+
+var classifier = func() secretClassifier {
+	var c secretClassifier
+	if err := json.Unmarshal(secretClassifierJSON, &c); err != nil || len(c.SecretSubstrings) == 0 {
+		panic(fmt.Sprintf("secret_classifier.json is unusable: %v", err))
+	}
+	return c
+}()
+
+func optionIsSecret(option string) bool {
+	lower := strings.ToLower(strings.TrimLeft(option, "."))
+	for _, n := range classifier.NotSecret {
+		if lower == n {
+			return false
+		}
+	}
+	for _, sub := range classifier.SecretSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *uciSectionResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -214,6 +247,15 @@ func (r *uciSectionResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					"Omitted, they are left unmanaged: never written and never deleted. " +
 					"Declared (even as `{}`), the map is authoritative: list options the device holds that it does not name are deleted.",
 			},
+			"sensitive_values": rschema.MapAttribute{
+				Optional:    true,
+				Sensitive:   true,
+				ElementType: types.StringType,
+				Description: "Scalar options that hold secret material, such as a wifi PSK. Written and deleted exactly like `values`, " +
+					"and together with `values` authoritative: an option the device holds that neither map declares is deleted. " +
+					"Redacted from plan output. Read keeps an option in the map that held it; an option neither held is placed here " +
+					"when its name is classified secret (secret_classifier.json, emitted by `uci-inventory secret-classifier`).",
+			},
 		},
 	}
 }
@@ -233,6 +275,18 @@ func (m *uciSectionModel) valueMap(ctx context.Context) (map[string]any, error) 
 	for k, v := range raw {
 		out[k] = v
 	}
+	if !m.SensitiveValues.IsNull() && !m.SensitiveValues.IsUnknown() {
+		secret := map[string]string{}
+		if diags := m.SensitiveValues.ElementsAs(ctx, &secret, false); diags.HasError() {
+			return nil, fmt.Errorf("sensitive_values is not a map of strings")
+		}
+		for k, v := range secret {
+			if _, dup := out[k]; dup {
+				return nil, fmt.Errorf("option %q is declared in both values and sensitive_values", k)
+			}
+			out[k] = v
+		}
+	}
 	if m.Lists.IsNull() || m.Lists.IsUnknown() {
 		return out, nil
 	}
@@ -242,7 +296,7 @@ func (m *uciSectionModel) valueMap(ctx context.Context) (map[string]any, error) 
 	}
 	for k, items := range lists {
 		if _, dup := out[k]; dup {
-			return nil, fmt.Errorf("option %q is declared in both values and lists", k)
+			return nil, fmt.Errorf("option %q is declared in lists and in values or sensitive_values", k)
 		}
 		arr := make([]any, len(items))
 		for i, it := range items {
@@ -251,6 +305,49 @@ func (m *uciSectionModel) valueMap(ctx context.Context) (map[string]any, error) 
 		out[k] = arr
 	}
 	return out, nil
+}
+
+func keysOf(ctx context.Context, m types.Map) map[string]bool {
+	out := map[string]bool{}
+	if m.IsNull() || m.IsUnknown() {
+		return out
+	}
+	held := map[string]string{}
+	m.ElementsAs(ctx, &held, false)
+	for k := range held {
+		out[k] = true
+	}
+	return out
+}
+
+func routeSecrets(ctx context.Context, scalars types.Map, prior uciSectionModel) (types.Map, types.Map, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	all := map[string]string{}
+	diags.Append(scalars.ElementsAs(ctx, &all, false)...)
+	heldSecret := keysOf(ctx, prior.SensitiveValues)
+	heldPlain := keysOf(ctx, prior.Values)
+	plain := map[string]string{}
+	secret := map[string]string{}
+	for k, v := range all {
+		switch {
+		case heldSecret[k]:
+			secret[k] = v
+		case heldPlain[k]:
+			plain[k] = v
+		case optionIsSecret(k):
+			secret[k] = v
+		default:
+			plain[k] = v
+		}
+	}
+	pv, d := types.MapValueFrom(ctx, types.StringType, plain)
+	diags.Append(d...)
+	if len(secret) == 0 && (prior.SensitiveValues.IsNull() || prior.SensitiveValues.IsUnknown()) {
+		return pv, types.MapNull(types.StringType), diags
+	}
+	sv, d := types.MapValueFrom(ctx, types.StringType, secret)
+	diags.Append(d...)
+	return pv, sv, diags
 }
 
 func splitOptions(ctx context.Context, vals map[string]any) (types.Map, types.Map, diag.Diagnostics) {
@@ -364,7 +461,10 @@ func (r *uciSectionResource) Read(ctx context.Context, req resource.ReadRequest,
 		sv, lv, diags := splitOptions(ctx, vals)
 		resp.Diagnostics.Append(diags...)
 		if !resp.Diagnostics.HasError() {
-			m.Values = sv
+			pv, secret, d := routeSecrets(ctx, sv, m)
+			resp.Diagnostics.Append(d...)
+			m.Values = pv
+			m.SensitiveValues = secret
 			m.Lists = lv
 		}
 	}

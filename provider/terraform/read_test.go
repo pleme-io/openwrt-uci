@@ -23,12 +23,13 @@ func readAgainst(t *testing.T, baseURL string) (kept bool, failed bool) {
 
 	state := tfsdk.State{Schema: sch.Schema}
 	held := uciSectionModel{
-		ID:      types.StringValue("network.lan"),
-		Config:  types.StringValue("network"),
-		Section: types.StringValue("lan"),
-		Type:    types.StringValue("interface"),
-		Values:  types.MapValueMust(types.StringType, map[string]attr.Value{"proto": types.StringValue("static")}),
-		Lists:   types.MapNull(types.ListType{ElemType: types.StringType}),
+		ID:              types.StringValue("network.lan"),
+		Config:          types.StringValue("network"),
+		Section:         types.StringValue("lan"),
+		Type:            types.StringValue("interface"),
+		Values:          types.MapValueMust(types.StringType, map[string]attr.Value{"proto": types.StringValue("static")}),
+		Lists:           types.MapNull(types.ListType{ElemType: types.StringType}),
+		SensitiveValues: types.MapNull(types.StringType),
 	}
 	if diags := state.Set(ctx, &held); diags.HasError() {
 		t.Fatalf("seeding state: %v", diags)

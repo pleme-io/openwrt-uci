@@ -55,6 +55,28 @@ impl SectionAddr {
     pub const fn is_anonymous(&self) -> bool {
         matches!(self, Self::Anonymous { .. })
     }
+
+    #[must_use]
+    pub fn ident(&self) -> String {
+        match self {
+            Self::Named(n) => n.clone(),
+            Self::Anonymous {
+                section_type,
+                type_index,
+            } => {
+                let mut s = section_type.replace('-', "_");
+                s.push('_');
+                s.push_str(&type_index.to_string());
+                s
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretRef {
+    Variable(String),
+    Empty,
 }
 
 /// One UCI section.
@@ -80,6 +102,7 @@ pub struct Section {
     pub lists: BTreeMap<String, Vec<String>>,
     /// Option names in this section that are secret-bearing.
     pub secret_options: Vec<String>,
+    pub secret_refs: BTreeMap<String, SecretRef>,
 }
 
 /// Whether every section carrying a given secret option carries the SAME one.
@@ -274,6 +297,7 @@ pub fn parse_package(
     // Keyed by (option, network) so credentials are compared only against the
     // other carriers serving the SAME network.
     let mut secret_vals: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+    let mut carried: Vec<(usize, String, Option<String>)> = Vec::new();
 
     for (key, val) in raw {
         let section_type = obj(val, ".type")
@@ -333,6 +357,13 @@ pub fn parse_package(
                 }
                 if option_is_secret(k) {
                     secret_options.push(k.clone());
+                    if let Some(s) = scalar(v) {
+                        carried.push((
+                            sections.len(),
+                            k.clone(),
+                            Some(s).filter(|s| !s.is_empty()),
+                        ));
+                    }
                     // Staged, not yet grouped: the `network` this section serves
                     // may appear after the secret in field order, so grouping
                     // waits until the whole section is read. An empty value is
@@ -374,10 +405,12 @@ pub fn parse_package(
             options,
             lists,
             secret_options,
+            secret_refs: BTreeMap::new(),
         });
     }
 
     let secret_agreement = agreements(secret_vals);
+    assign_secret_refs(name, &mut sections, carried)?;
 
     Ok(Package {
         name: name.to_owned(),
@@ -385,6 +418,36 @@ pub fn parse_package(
         sections,
         secret_agreement,
     })
+}
+
+fn assign_secret_refs(
+    package: &str,
+    sections: &mut [Section],
+    mut carried: Vec<(usize, String, Option<String>)>,
+) -> Result<(), SurveyError> {
+    carried.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let mut classes: Vec<(String, String)> = Vec::new();
+    for (idx, option, value) in carried {
+        let reference = match value {
+            None => SecretRef::Empty,
+            Some(v) => {
+                if let Some((_, name)) = classes.iter().find(|(seen, _)| *seen == v) {
+                    SecretRef::Variable(name.clone())
+                } else {
+                    let name = format!("{package}_{option}_{}", sections[idx].addr.ident());
+                    if classes.iter().any(|(_, n)| *n == name) {
+                        return Err(SurveyError::Malformed(format!(
+                            "{package}: two secret classes derive the variable name {name}"
+                        )));
+                    }
+                    classes.push((v, name.clone()));
+                    SecretRef::Variable(name)
+                }
+            }
+        };
+        sections[idx].secret_refs.insert(option, reference);
+    }
+    Ok(())
 }
 
 /// Collapse staged secret values into verdicts, consuming them.

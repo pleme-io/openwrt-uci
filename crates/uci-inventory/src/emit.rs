@@ -9,7 +9,7 @@
 //! derived.json` works and we did not have to grow a second emitter (and a
 //! second class of quoting bug) to get a values file.
 
-use crate::inventory::{Inventory, SectionAddr};
+use crate::inventory::{Inventory, SecretRef, SectionAddr};
 use crate::rename::Rename;
 use ubus_facade::json::Json;
 
@@ -38,66 +38,243 @@ pub enum Scope {
 /// Defaults to [`Scope::StableOnly`] because the output of this function is
 /// meant to be COMMITTED, and the unstable half must not become committed
 /// config by omission.
+///
+/// Secret-bearing packages contribute their STRUCTURAL options here: every
+/// option `option_is_secret` and `capture::STRUCTURAL` agree is not material.
+/// An unrecognised option is OMITTED, never guessed at.
 #[must_use]
 pub fn helm_values_scoped(inv: &Inventory, scope: Scope) -> Json {
-    let sections: Vec<Json> = inv
+    let (rows, _) = rows(inv, scope, SecretPackages::Structural).unwrap_or_else(|_| unreachable!());
+    values_json(&rows, None)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretPackages {
+    Omit,
+    Structural,
+    Refs,
+}
+
+pub const REF_PACKAGES: &[&str] = &["wireless"];
+
+/// # Errors
+///
+/// In [`SecretPackages::Refs`], a section of a ref package holding a secret
+/// option that is not a scalar.
+pub fn helm_values_with(
+    inv: &Inventory,
+    scope: Scope,
+    secrets: SecretPackages,
+) -> Result<Json, String> {
+    let (rows, vars) = rows(inv, scope, secrets)?;
+    Ok(values_json(
+        &rows,
+        (secrets == SecretPackages::Refs).then_some(&vars),
+    ))
+}
+
+/// # Errors
+///
+/// As [`helm_values_with`].
+pub fn helm_values_yaml_with(
+    inv: &Inventory,
+    scope: Scope,
+    secrets: SecretPackages,
+) -> Result<String, String> {
+    let (mut rows, vars) = rows(inv, scope, secrets)?;
+    rows.sort_by(|a, b| (a.pkg, a.section.addr.as_uci()).cmp(&(b.pkg, b.section.addr.as_uci())));
+    let mut o = String::from("sections:\n");
+    for r in &rows {
+        o.push_str("  - config: ");
+        o.push_str(&yaml_quote(r.pkg));
+        o.push_str("\n    section: ");
+        o.push_str(&yaml_quote(&r.section.addr.as_uci()));
+        o.push_str("\n    type: ");
+        o.push_str(&yaml_quote(&r.section.section_type));
+        yaml_map(&mut o, "values", &r.values, true);
+        if !r.lists.is_empty() {
+            o.push_str("    lists:\n");
+            for (k, items) in &r.lists {
+                o.push_str("      ");
+                o.push_str(&yaml_quote(k));
+                o.push_str(":\n");
+                for it in *items {
+                    o.push_str("        - ");
+                    o.push_str(&yaml_quote(it));
+                    o.push('\n');
+                }
+            }
+        }
+        if !r.sensitive.is_empty() {
+            yaml_map(&mut o, "sensitive_values", &r.sensitive, false);
+        }
+    }
+    if secrets == SecretPackages::Refs {
+        if vars.is_empty() {
+            o.push_str("secretVariables: []\n");
+        } else {
+            o.push_str("secretVariables:\n");
+            for v in &vars {
+                o.push_str("  - ");
+                o.push_str(&yaml_quote(v));
+                o.push('\n');
+            }
+        }
+    }
+    Ok(o)
+}
+
+struct Row<'a> {
+    pkg: &'a str,
+    section: &'a crate::inventory::Section,
+    values: Vec<(&'a str, &'a str)>,
+    lists: Vec<(&'a str, &'a Vec<String>)>,
+    sensitive: Vec<(&'a str, String)>,
+}
+
+type Rows<'a> = (Vec<Row<'a>>, std::collections::BTreeSet<String>);
+
+fn rows(inv: &Inventory, scope: Scope, secrets: SecretPackages) -> Result<Rows<'_>, String> {
+    let in_scope =
+        |s: &crate::inventory::Section| scope == Scope::IncludePositional || !s.addr.is_anonymous();
+    let mut out: Vec<Row<'_>> = inv
         .managed_sections()
-        .filter(|(_, s)| scope == Scope::IncludePositional || !s.addr.is_anonymous())
-        .map(|(pkg, s)| {
-            let values: Vec<(String, Json)> = s
+        .filter(|(_, s)| in_scope(s))
+        .map(|(pkg, s)| Row {
+            pkg,
+            section: s,
+            values: s
                 .options
                 .iter()
-                .map(|(k, v)| (k.clone(), Json::str(v)))
-                .collect();
-            section_json(pkg, s, values, lists_json(s.lists.iter()))
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect(),
+            lists: s.lists.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+            sensitive: Vec::new(),
         })
         .collect();
-    // ── ★ Secret-bearing packages contribute their STRUCTURAL options ─────
-    // Previously they contributed nothing, so `wireless` was unmanageable
-    // whole because one option in it is a PSK — while `channel`, `htmode`,
-    // `disabled` and `ssid` sat right beside it, already classified
-    // non-secret by the same authority that decides what to scrub.
-    //
-    // Safe because `uci set` MERGES (measured on a live GL-MT6000,
-    // 2026-09-18: setting only `system.@system[0].zonename` left `hostname`
-    // untouched), so a section declaring only structural options leaves every
-    // undeclared option — the secret included — exactly as the device has it.
-    //
-    // Fail-closed: an option is emitted only when `option_is_secret` says it
-    // is not secret. An unrecognised option is OMITTED, never guessed at.
-    let mut sections = sections;
+    let mut vars = std::collections::BTreeSet::new();
     for (pkg, sec) in inv.structural_sections() {
-        if scope != Scope::IncludePositional && sec.addr.is_anonymous() {
+        if !in_scope(sec) {
             continue;
         }
-        let values: Vec<(String, Json)> = sec
-            .options
-            .iter()
-            // ★ ALLOWLIST, not a denylist. `!option_is_secret(k)` is
-            // fail-OPEN: it emits anything not RECOGNISED as secret, which is
-            // precisely the NordVPN case this crate already measured — a
-            // bearer token in a field called `username` matches no secret
-            // substring. Caught by
-            // `an_unrecognised_option_in_a_secret_package_is_omitted`.
-            //
-            // `STRUCTURAL` is the capture side's existing allowlist of fields
-            // kept verbatim while scrubbing. Reusing it keeps ONE authority
-            // for "measurably not material" rather than minting a second list
-            // that drifts.
-            .filter(|(k, _)| structural(k))
-            .map(|(k, v)| (k.clone(), Json::str(v)))
-            .collect();
-        // A section whose every option is secret contributes nothing: an
-        // empty `values` would declare "this section has no options", which
-        // is a claim about the device we have not measured and do not mean.
-        let lists = lists_json(sec.lists.iter().filter(|(k, _)| structural(k)));
-        if values.is_empty() && lists.is_empty() {
-            continue;
+        match secrets {
+            SecretPackages::Omit => {}
+            SecretPackages::Structural => {
+                let values: Vec<(&str, &str)> = sec
+                    .options
+                    .iter()
+                    .filter(|(k, _)| structural(k))
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let lists: Vec<(&str, &Vec<String>)> = sec
+                    .lists
+                    .iter()
+                    .filter(|(k, _)| structural(k))
+                    .map(|(k, v)| (k.as_str(), v))
+                    .collect();
+                if values.is_empty() && lists.is_empty() {
+                    continue;
+                }
+                out.push(Row {
+                    pkg,
+                    section: sec,
+                    values,
+                    lists,
+                    sensitive: Vec::new(),
+                });
+            }
+            SecretPackages::Refs if REF_PACKAGES.contains(&pkg) => {
+                let mut sensitive = Vec::with_capacity(sec.secret_options.len());
+                for opt in &sec.secret_options {
+                    let reference = match sec.secret_refs.get(opt) {
+                        Some(SecretRef::Variable(name)) => {
+                            vars.insert(name.clone());
+                            format!("${{var.{name}}}")
+                        }
+                        Some(SecretRef::Empty) => String::new(),
+                        None => {
+                            return Err(format!(
+                                "{pkg}.{}: secret option {opt} is not a scalar and cannot be carried as a variable",
+                                sec.addr.as_uci()
+                            ));
+                        }
+                    };
+                    sensitive.push((opt.as_str(), reference));
+                }
+                out.push(Row {
+                    pkg,
+                    section: sec,
+                    values: sec
+                        .options
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect(),
+                    lists: sec.lists.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+                    sensitive,
+                });
+            }
+            SecretPackages::Refs => {}
         }
-        sections.push(section_json(pkg, sec, values, lists));
     }
+    Ok((out, vars))
+}
 
-    Json::obj([("sections", Json::Arr(sections))])
+fn values_json(rows: &[Row<'_>], vars: Option<&std::collections::BTreeSet<String>>) -> Json {
+    let sections: Vec<Json> = rows
+        .iter()
+        .map(|r| {
+            let mut fields = vec![
+                ("config".to_owned(), Json::str(r.pkg)),
+                ("section".to_owned(), Json::str(r.section.addr.as_uci())),
+                ("type".to_owned(), Json::str(&r.section.section_type)),
+                (
+                    "values".to_owned(),
+                    Json::Obj(
+                        r.values
+                            .iter()
+                            .map(|(k, v)| ((*k).to_owned(), Json::str(*v)))
+                            .collect(),
+                    ),
+                ),
+            ];
+            if !r.lists.is_empty() {
+                fields.push((
+                    "lists".to_owned(),
+                    Json::Obj(
+                        r.lists
+                            .iter()
+                            .map(|(k, items)| {
+                                (
+                                    (*k).to_owned(),
+                                    Json::Arr(items.iter().map(Json::str).collect()),
+                                )
+                            })
+                            .collect(),
+                    ),
+                ));
+            }
+            if !r.sensitive.is_empty() {
+                fields.push((
+                    "sensitive_values".to_owned(),
+                    Json::Obj(
+                        r.sensitive
+                            .iter()
+                            .map(|(k, v)| ((*k).to_owned(), Json::str(v)))
+                            .collect(),
+                    ),
+                ));
+            }
+            Json::Obj(fields)
+        })
+        .collect();
+    let mut doc = vec![("sections".to_owned(), Json::Arr(sections))];
+    if let Some(v) = vars {
+        doc.push((
+            "secretVariables".to_owned(),
+            Json::Arr(v.iter().map(Json::str).collect()),
+        ));
+    }
+    Json::Obj(doc)
 }
 
 fn structural(k: &str) -> bool {
@@ -105,30 +282,72 @@ fn structural(k: &str) -> bool {
     crate::capture::STRUCTURAL.contains(&lower.as_str()) && !crate::disposition::option_is_secret(k)
 }
 
-fn lists_json<'a>(
-    lists: impl Iterator<Item = (&'a String, &'a Vec<String>)>,
-) -> Vec<(String, Json)> {
-    lists
-        .map(|(k, items)| (k.clone(), Json::Arr(items.iter().map(Json::str).collect())))
-        .collect()
+fn yaml_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
-fn section_json(
-    pkg: &str,
-    s: &crate::inventory::Section,
-    values: Vec<(String, Json)>,
-    lists: Vec<(String, Json)>,
-) -> Json {
-    let mut fields = vec![
-        ("config".to_owned(), Json::str(pkg)),
-        ("section".to_owned(), Json::str(s.addr.as_uci())),
-        ("type".to_owned(), Json::str(&s.section_type)),
-        ("values".to_owned(), Json::Obj(values)),
-    ];
-    if !lists.is_empty() {
-        fields.push(("lists".to_owned(), Json::Obj(lists)));
+fn yaml_map<V: AsRef<str>>(
+    o: &mut String,
+    key: &str,
+    entries: &[(&str, V)],
+    empty_as_braces: bool,
+) {
+    if entries.is_empty() {
+        if empty_as_braces {
+            o.push_str("\n    ");
+            o.push_str(key);
+            o.push_str(": {}\n");
+        }
+        return;
     }
-    Json::Obj(fields)
+    if empty_as_braces {
+        o.push('\n');
+    }
+    o.push_str("    ");
+    o.push_str(key);
+    o.push_str(":\n");
+    for (k, v) in entries {
+        o.push_str("      ");
+        o.push_str(&yaml_quote(k));
+        o.push_str(": ");
+        o.push_str(&yaml_quote(v.as_ref()));
+        o.push('\n');
+    }
+}
+
+#[must_use]
+pub fn secret_classifier() -> Json {
+    Json::obj([
+        (
+            "notSecret",
+            Json::Arr(
+                crate::disposition::NOT_SECRET
+                    .iter()
+                    .map(|s| Json::str(*s))
+                    .collect(),
+            ),
+        ),
+        (
+            "secretSubstrings",
+            Json::Arr(
+                crate::disposition::SECRET_SUBSTRINGS
+                    .iter()
+                    .map(|s| Json::str(*s))
+                    .collect(),
+            ),
+        ),
+    ])
 }
 
 /// [`helm_values_scoped`] with the safe default scope.
@@ -147,18 +366,34 @@ pub fn helm_values(inv: &Inventory) -> Json {
 /// blocks is unmeasured, so today these are consumed by the CLI import path.
 #[must_use]
 pub fn imports_scoped(inv: &Inventory, scope: Scope) -> Json {
-    let entries: Vec<Json> = inv
-        .managed_sections()
-        .filter(|(_, s)| scope == Scope::IncludePositional || !s.addr.is_anonymous())
-        .map(|(pkg, s)| {
+    imports_with(inv, scope, SecretPackages::Omit).unwrap_or_else(|_| unreachable!())
+}
+
+/// # Errors
+///
+/// As [`helm_values_with`].
+pub fn imports_with(
+    inv: &Inventory,
+    scope: Scope,
+    secrets: SecretPackages,
+) -> Result<Json, String> {
+    let secrets = if secrets == SecretPackages::Refs {
+        SecretPackages::Refs
+    } else {
+        SecretPackages::Omit
+    };
+    let (rows, _) = rows(inv, scope, secrets)?;
+    let entries: Vec<Json> = rows
+        .iter()
+        .map(|r| {
             Json::obj([
-                ("to", Json::str(terraform_address(pkg, &s.addr))),
-                ("id", Json::str(import_id(pkg, &s.addr))),
-                ("anonymous", Json::Bool(s.addr.is_anonymous())),
+                ("to", Json::str(terraform_address(r.pkg, &r.section.addr))),
+                ("id", Json::str(import_id(r.pkg, &r.section.addr))),
+                ("anonymous", Json::Bool(r.section.addr.is_anonymous())),
             ])
         })
         .collect();
-    Json::obj([("import", Json::Arr(entries))])
+    Ok(Json::obj([("import", Json::Arr(entries))]))
 }
 
 /// [`imports_scoped`] with the safe default scope.
@@ -182,17 +417,7 @@ pub fn terraform_address(package: &str, addr: &SectionAddr) -> String {
     let mut s = String::from("openwrt_uci_section.");
     s.push_str(package);
     s.push('_');
-    match addr {
-        SectionAddr::Named(n) => s.push_str(n),
-        SectionAddr::Anonymous {
-            section_type,
-            type_index,
-        } => {
-            s.push_str(&section_type.replace('-', "_"));
-            s.push('_');
-            s.push_str(&type_index.to_string());
-        }
-    }
+    s.push_str(&addr.ident());
     s
 }
 
@@ -312,60 +537,7 @@ pub fn renames(rs: &[Rename]) -> Json {
 /// UCI values and all of them mean something else unquoted.
 #[must_use]
 pub fn helm_values_yaml(inv: &Inventory, scope: Scope) -> String {
-    fn q(s: &str) -> String {
-        let mut out = String::with_capacity(s.len() + 2);
-        out.push('"');
-        for c in s.chars() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                _ => out.push(c),
-            }
-        }
-        out.push('"');
-        out
-    }
-    let mut o = String::from("sections:\n");
-    let mut rows: Vec<(&str, &crate::inventory::Section)> = inv
-        .managed_sections()
-        .filter(|(_, s)| scope == Scope::IncludePositional || !s.addr.is_anonymous())
-        .collect();
-    rows.sort_by(|a, b| (a.0, a.1.addr.as_uci()).cmp(&(b.0, b.1.addr.as_uci())));
-    for (pkg, s) in rows {
-        o.push_str("  - config: ");
-        o.push_str(&q(pkg));
-        o.push_str("\n    section: ");
-        o.push_str(&q(&s.addr.as_uci()));
-        o.push_str("\n    type: ");
-        o.push_str(&q(&s.section_type));
-        if s.options.is_empty() {
-            o.push_str("\n    values: {}\n");
-        } else {
-            o.push_str("\n    values:\n");
-            for (k, v) in &s.options {
-                o.push_str("      ");
-                o.push_str(&q(k));
-                o.push_str(": ");
-                o.push_str(&q(v));
-                o.push('\n');
-            }
-        }
-        if !s.lists.is_empty() {
-            o.push_str("    lists:\n");
-            for (k, items) in &s.lists {
-                o.push_str("      ");
-                o.push_str(&q(k));
-                o.push_str(":\n");
-                for it in items {
-                    o.push_str("        - ");
-                    o.push_str(&q(it));
-                    o.push('\n');
-                }
-            }
-        }
-    }
-    o
+    helm_values_yaml_with(inv, scope, SecretPackages::Omit).unwrap_or_else(|_| unreachable!())
 }
 
 #[cfg(test)]
@@ -391,6 +563,7 @@ mod tests {
                             section_type: "interface".to_owned(),
                             options: options.clone(),
                             secret_options: vec![],
+                            secret_refs: BTreeMap::new(),
                             lists: std::collections::BTreeMap::new(),
                         },
                         Section {
@@ -402,6 +575,7 @@ mod tests {
                             section_type: "device".to_owned(),
                             options: BTreeMap::new(),
                             secret_options: vec![],
+                            secret_refs: BTreeMap::new(),
                             lists: std::collections::BTreeMap::new(),
                         },
                     ],
@@ -431,6 +605,7 @@ mod tests {
                             o
                         },
                         secret_options: vec!["key".to_owned()],
+                        secret_refs: BTreeMap::new(),
                         lists: std::collections::BTreeMap::new(),
                     }],
                     secret_agreement: vec![],
@@ -515,6 +690,7 @@ mod tests {
                     section_type: "t".to_owned(),
                     options,
                     secret_options: vec![],
+                    secret_refs: BTreeMap::new(),
                     lists: std::collections::BTreeMap::new(),
                 }],
             }],
@@ -606,5 +782,188 @@ mod tests {
         let r = report(&inv()).render();
         assert!(r.contains("sectionsManagedAnonymous"));
         assert!(r.contains("\"sectionsManagedAnonymous\": 1"));
+    }
+
+    fn surveyed(ifaces: &[(&str, &str, &str)]) -> Inventory {
+        let mut body = String::from(
+            r#"{"values":{"radio0":{".type":"wifi-device",".name":"radio0",".anonymous":false,".index":0,"channel":"6"}"#,
+        );
+        for (i, (name, network, psk)) in ifaces.iter().enumerate() {
+            body.push_str(&format!(
+                r#","{name}":{{".type":"wifi-iface",".name":"{name}",".anonymous":false,".index":{},"device":"radio0","network":"{network}","ssid":"ssid_{name}","encryption":"psk2","key":"{psk}"}}"#,
+                i + 1
+            ));
+        }
+        body.push_str("}}");
+        let wireless = ubus_facade::json::parse(&body).expect("fixture parses");
+        let network = ubus_facade::json::parse(
+            r#"{"values":{"lan":{".type":"interface",".name":"lan",".anonymous":false,".index":0,"proto":"static"}}}"#,
+        )
+        .expect("fixture parses");
+        crate::inventory::survey(&[
+            ("network".to_owned(), network),
+            ("wireless".to_owned(), wireless),
+        ])
+        .expect("surveys")
+    }
+
+    fn refs_json(i: &Inventory) -> String {
+        helm_values_with(i, Scope::StableOnly, SecretPackages::Refs)
+            .expect("emits")
+            .render()
+    }
+
+    fn refs_yaml(i: &Inventory) -> String {
+        helm_values_yaml_with(i, Scope::StableOnly, SecretPackages::Refs).expect("emits")
+    }
+
+    #[test]
+    fn equal_psks_share_one_variable() {
+        let i = surveyed(&[
+            ("home_a", "lan", "samevalue1"),
+            ("home_b", "lan", "samevalue1"),
+        ]);
+        let j = refs_json(&i);
+        assert_eq!(j.matches("${var.wireless_key_home_a}").count(), 2, "{j}");
+        assert!(!j.contains("wireless_key_home_b"), "{j}");
+        let y = refs_yaml(&i);
+        assert!(
+            y.contains("secretVariables:\n  - \"wireless_key_home_a\"\n"),
+            "{y}"
+        );
+        assert_eq!(y.matches("  - \"wireless_key_").count(), 1, "{y}");
+    }
+
+    #[test]
+    fn different_psks_get_two_variables() {
+        let i = surveyed(&[
+            ("home_a", "lan", "firstvalue"),
+            ("guest_a", "guest", "secondvalue"),
+            ("home_b", "lan", "firstvalue"),
+        ]);
+        let j = refs_json(&i);
+        assert_eq!(j.matches("${var.wireless_key_home_a}").count(), 2, "{j}");
+        assert_eq!(j.matches("${var.wireless_key_guest_a}").count(), 1, "{j}");
+        let y = refs_yaml(&i);
+        assert!(
+            y.contains(
+                "secretVariables:\n  - \"wireless_key_guest_a\"\n  - \"wireless_key_home_a\"\n"
+            ),
+            "{y}"
+        );
+    }
+
+    #[test]
+    fn a_ref_section_is_emitted_whole() {
+        let i = surveyed(&[("home_a", "lan", "v")]);
+        let y = refs_yaml(&i);
+        for want in [
+            "section: \"radio0\"",
+            "\"channel\": \"6\"",
+            "\"encryption\": \"psk2\"",
+            "\"device\": \"radio0\"",
+            "    sensitive_values:\n      \"key\": \"${var.wireless_key_home_a}\"\n",
+        ] {
+            assert!(y.contains(want), "missing {want}:\n{y}");
+        }
+    }
+
+    #[test]
+    fn wireless_stays_out_of_the_default_output() {
+        let i = surveyed(&[("home_a", "lan", "v")]);
+        let y = helm_values_yaml(&i, Scope::StableOnly);
+        let j = helm_values_with(&i, Scope::StableOnly, SecretPackages::Omit)
+            .expect("emits")
+            .render();
+        for out in [&y, &j] {
+            assert!(!out.contains("wireless"), "{out}");
+            assert!(!out.contains("secretVariables"), "{out}");
+            assert!(out.contains("\"lan\""), "{out}");
+        }
+    }
+
+    #[test]
+    fn no_secret_value_reaches_any_output() {
+        let sentinels = [
+            "SENTINEL-PSK-0001",
+            "sentinel with spaces",
+            "quote\\\"inside",
+            "${var.wireless_key_home_a}x",
+            "pa\u{e7}\u{e3}o-unicode",
+        ];
+        let mut seed: u64 = 0x5eed;
+        for round in 0..64 {
+            let n = 1 + (round % 5);
+            let mut ifaces = Vec::new();
+            let names: Vec<String> = (0..n).map(|k| format!("iface_{k}")).collect();
+            for (k, name) in names.iter().enumerate() {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let pick = usize::try_from(seed >> 33).unwrap_or(0) % sentinels.len();
+                let network = if k % 2 == 0 { "lan" } else { "guest" };
+                ifaces.push((name.as_str(), network, sentinels[pick]));
+            }
+            let i = surveyed(&ifaces);
+            let outputs = [
+                refs_json(&i),
+                refs_yaml(&i),
+                helm_values(&i).render(),
+                helm_values_yaml(&i, Scope::IncludePositional),
+                report(&i).render(),
+                imports_scoped(&i, Scope::IncludePositional).render(),
+                format!("{i:?}"),
+            ];
+            for out in &outputs {
+                for s in &sentinels {
+                    let escaped = s.replace('"', "\\\"");
+                    if s.starts_with("${var.") {
+                        assert!(
+                            !out.contains(s),
+                            "round {round}: {s} reached output:\n{out}"
+                        );
+                    } else {
+                        assert!(
+                            !out.contains(s) && !out.contains(&escaped),
+                            "round {round}: {s} reached output:\n{out}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn imports_with_secret_refs_adopt_the_wireless_sections() {
+        let i = surveyed(&[("home_a", "lan", "v")]);
+        let with = imports_with(&i, Scope::StableOnly, SecretPackages::Refs)
+            .expect("emits")
+            .render();
+        assert!(with.contains("\"wireless.home_a\""), "{with}");
+        assert!(
+            with.contains("openwrt_uci_section.wireless_radio0"),
+            "{with}"
+        );
+        let without = imports(&i).render();
+        assert!(!without.contains("wireless"), "{without}");
+        assert!(without.contains("network.lan"), "{without}");
+    }
+
+    #[test]
+    fn an_empty_psk_is_carried_as_empty_not_as_a_variable() {
+        let i = surveyed(&[("open_a", "lan", "")]);
+        let y = refs_yaml(&i);
+        assert!(y.contains("\"key\": \"\""), "{y}");
+        assert!(y.contains("secretVariables: []"), "{y}");
+    }
+
+    #[test]
+    fn the_provider_classifier_file_is_the_crate_classifier() {
+        let committed = include_str!("../../../provider/terraform/secret_classifier.json");
+        assert_eq!(
+            committed,
+            secret_classifier().render(),
+            "regenerate with `uci-inventory secret-classifier > provider/terraform/secret_classifier.json`"
+        );
     }
 }

@@ -58,8 +58,9 @@ func dnsmasqHeld(lists types.Map) uciSectionModel {
 	return uciSectionModel{
 		ID: types.StringValue("dhcp.dnsmasq_0"), Config: types.StringValue("dhcp"),
 		Section: types.StringValue("dnsmasq_0"), Type: types.StringValue("dnsmasq"),
-		Values: types.MapValueMust(types.StringType, map[string]attr.Value{"domain": types.StringValue("lan")}),
-		Lists:  lists,
+		Values:          types.MapValueMust(types.StringType, map[string]attr.Value{"domain": types.StringValue("lan")}),
+		Lists:           lists,
+		SensitiveValues: types.MapNull(types.StringType),
 	}
 }
 
@@ -112,7 +113,8 @@ func TestImportOfASectionWithListsMatchesTheSameDeclaration(t *testing.T) {
 		Values: types.MapValueMust(types.StringType, map[string]attr.Value{
 			"name": types.StringValue("lan"), "input": types.StringValue("ACCEPT"),
 		}),
-		Lists: listsValue(t, map[string][]string{"network": {"lan", "guest"}}),
+		Lists:           listsValue(t, map[string][]string{"network": {"lan", "guest"}}),
+		SensitiveValues: types.MapNull(types.StringType),
 	}
 	want := tfsdk.State{Schema: sch}
 	if d := want.Set(ctx, &declared); d.HasError() {

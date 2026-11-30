@@ -14,7 +14,7 @@ const USAGE: &str = "\
 uci-inventory — survey an OpenWrt device's UCI surface and derive declared config
 
 USAGE:
-    uci-inventory <survey|values|imports|ready|cr|renames|fleet> [--adapter HOST:PORT]
+    uci-inventory <survey|values|imports|ready|cr|renames|fleet|secret-classifier> [--adapter HOST:PORT]
 
 SUBCOMMANDS:
     survey     coverage report: what exists, what we manage, why we decline the rest
@@ -32,6 +32,9 @@ SUBCOMMANDS:
     cr <file>  read back a RENDERED InfrastructureTemplate: --tf emits the
                Terraform body for an executor, otherwise a resource summary.
                Needs no device — it reads what the chart produced.
+    secret-classifier
+               the option-name classifier the provider mirrors (JSON). Needs no
+               device.
     renames    proposed stable names for anonymous sections. A PROPOSAL by
                default; --apply performs them, which is the ONE mutating path
                in this tool. It is an adoption step (the sibling of terraform
@@ -51,6 +54,14 @@ OPTIONS:
                            the same as a policy.
     --yaml                 `values`: emit YAML instead of JSON.
                            `fleet`: also list every constant, not just the count.
+    --with-secret-refs     `values`, `imports`: also emit every `wireless` section whole, each
+                           secret option in `sensitive_values` as `${var.<name>}`,
+                           one variable per distinct value, and list the names in
+                           `secretVariables`. The values never leave the device.
+    --structural-secrets   `values`: also emit secret-bearing sections reduced to
+                           their structural options. The provider deletes the
+                           options a section does not declare, so applying this
+                           deletes the secret.
     --include-positional   also emit sections addressed as @type[N]. OFF by
                            default: a positional address committed to git keeps
                            resolving after a section is inserted or deleted —
@@ -79,6 +90,11 @@ fn main() -> ExitCode {
     // exactly when you most want to inspect what was declared.
     if cmd == "cr" {
         return run_cr(positionals.first().map(String::as_str), tf_only);
+    }
+
+    if cmd == "secret-classifier" {
+        print!("{}", emit::secret_classifier().render());
+        return ExitCode::SUCCESS;
     }
 
     // ★ `fleet` reads FILES for the same reason `cr` does, and more so: it
@@ -118,9 +134,22 @@ fn main() -> ExitCode {
         }
     };
 
-    if cmd == "values" && as_yaml {
-        print!("{}", emit::helm_values_yaml(&inv, scope));
-        return ExitCode::SUCCESS;
+    if cmd == "values" {
+        let rendered = if as_yaml {
+            emit::helm_values_yaml_with(&inv, scope, opts.secrets)
+        } else {
+            emit::helm_values_with(&inv, scope, opts.secrets).map(|j| j.render())
+        };
+        return match rendered {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if cmd == "ready" {
         return run_ready(&adapter, &inv);
@@ -134,8 +163,13 @@ fn main() -> ExitCode {
 
     let out = match cmd.as_str() {
         "survey" => emit::report(&inv),
-        "values" => emit::helm_values_scoped(&inv, scope),
-        "imports" => emit::imports_scoped(&inv, scope),
+        "imports" => match emit::imports_with(&inv, scope, opts.secrets) {
+            Ok(j) => j,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        },
         "renames" => {
             let proposed = uci_inventory::rename::propose_all(&inv);
             if do_apply {
@@ -342,6 +376,7 @@ struct Opts {
     /// would have compared one router against nothing and been refused as
     /// TooFewRouters, which reads as a bad fleet rather than a dropped argument.
     positionals: Vec<String>,
+    secrets: emit::SecretPackages,
 }
 
 fn parse_flags(args: &[String]) -> Result<Opts, ExitCode> {
@@ -354,6 +389,7 @@ fn parse_flags(args: &[String]) -> Result<Opts, ExitCode> {
         pin: None,
         emit_pin: false,
         positionals: Vec::new(),
+        secrets: emit::SecretPackages::Omit,
     };
     let mut i = 0;
     while i < args.len() {
@@ -389,6 +425,14 @@ fn parse_flags(args: &[String]) -> Result<Opts, ExitCode> {
             }
             "--emit-pin" => {
                 o.emit_pin = true;
+                i += 1;
+            }
+            "--with-secret-refs" => {
+                o.secrets = emit::SecretPackages::Refs;
+                i += 1;
+            }
+            "--structural-secrets" => {
+                o.secrets = emit::SecretPackages::Structural;
                 i += 1;
             }
             "--include-positional" => {

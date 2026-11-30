@@ -304,6 +304,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
             secret_options: vec![],
+            secret_refs: std::collections::BTreeMap::new(),
             lists: std::collections::BTreeMap::new(),
         }
     }
@@ -385,6 +386,7 @@ mod tests {
             section_type: "rule".to_owned(),
             options: std::collections::BTreeMap::new(),
             secret_options: vec![],
+            secret_refs: std::collections::BTreeMap::new(),
             lists: std::collections::BTreeMap::new(),
         });
         let r = propose(&pkg(sections));
@@ -400,6 +402,7 @@ mod tests {
             section_type: "zone".to_owned(),
             options: std::collections::BTreeMap::new(),
             secret_options: vec![],
+            secret_refs: std::collections::BTreeMap::new(),
             lists: std::collections::BTreeMap::new(),
         }]);
         assert!(propose(&p).is_empty());
