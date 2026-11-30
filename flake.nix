@@ -55,8 +55,50 @@
           meta.mainProgram = "roteador-bootstrap";
         };
       bootstrap = lib.genAttrs systems bootstrapFor;
+      routerTarget = "aarch64-unknown-linux-musl";
+      ubusHttpRouterFor =
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          fenix = substrate.inputs.fenix.packages.${system};
+          toolchain = fenix.combine [
+            fenix.stable.rustc
+            fenix.stable.cargo
+            fenix.targets.${routerTarget}.stable.rust-std
+          ];
+          hostTriple = pkgs.stdenv.buildPlatform.rust.rustcTarget;
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "ubus-http-${routerTarget}";
+          version = "0.1.0";
+          src = self;
+          nativeBuildInputs = [
+            toolchain
+            pkgs.llvmPackages.bintools-unwrapped
+          ];
+          env = {
+            CARGO_BUILD_TARGET = routerTarget;
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = "${toolchain}/lib/rustlib/${hostTriple}/bin/rust-lld";
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = "-C target-feature=+crt-static -C link-self-contained=yes";
+          };
+          buildPhase = ''
+            export CARGO_HOME=$TMPDIR/cargo-home
+            cargo build --offline --locked --release -p ubus-http
+          '';
+          installPhase = ''
+            llvm-objcopy --remove-section .comment target/${routerTarget}/release/ubus-http
+            install -Dm755 target/${routerTarget}/release/ubus-http $out/bin/ubus-http
+          '';
+          dontStrip = true;
+          dontPatchELF = true;
+          meta.platforms = lib.platforms.all;
+        };
+      ubusHttpRouter = lib.genAttrs systems ubusHttpRouterFor;
       rustOutputs = {
-        packages = lib.genAttrs systems (s: { roteador-bootstrap = bootstrap.${s}; });
+        packages = lib.genAttrs systems (s: {
+          roteador-bootstrap = bootstrap.${s};
+          ubus-http-router = ubusHttpRouter.${s};
+        });
         checks = lib.genAttrs systems (s: { roteador-bootstrap = bootstrap.${s}; });
         apps = lib.genAttrs systems (s: {
           roteador-bootstrap = {
